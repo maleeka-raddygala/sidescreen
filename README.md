@@ -60,7 +60,7 @@ and a Debian 13 receiver (Plasma, Moonlight 6.2) over Thunderbolt 4:
 **Receiver** — the machine that becomes the display:
 
 ```sh
-git clone <this repository> && cd sidescreen
+git clone https://github.com/maleeka-raddygala/sidescreen.git && cd sidescreen
 ./install.sh
 ```
 
@@ -76,7 +76,7 @@ command into `~/.local/bin`. No root needed.
 2. From your graphical session:
 
    ```sh
-   git clone <this repository> && cd sidescreen
+   git clone https://github.com/maleeka-raddygala/sidescreen.git && cd sidescreen
    host/install.sh
    ```
 
