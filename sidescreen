@@ -1,0 +1,343 @@
+#!/usr/bin/env bash
+# sidescreen — use this Linux machine as a display for another computer.
+#
+# A laptop's USB-C/Thunderbolt/HDMI ports are video outputs; nothing can make
+# them accept a display signal. sidescreen gets the same result another way:
+# the other computer ("sender") streams a screen with Sunshine, and this
+# machine ("receiver") shows it fullscreen with Moonlight. Over a
+# Thunderbolt/USB4 cable the link is a direct ~20 Gbit/s network connection;
+# Ethernet or Wi-Fi work too.
+#
+# See README.md for setup.
+set -u
+
+VERSION="0.1.0"
+
+CONFIG_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/sidescreen/config"
+DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/sidescreen"
+HOST_FILE="$DATA_DIR/last-host"
+LOG="$DATA_DIR/last-run.log"
+PID_FILE="${XDG_RUNTIME_DIR:-$DATA_DIR}/sidescreen.pid"
+
+# --- settings: defaults < config file < environment < flags ------------------
+env_keep() { # remember values given in the environment so the config can't override them
+  local v; for v in "$@"; do [ -n "${!v+x}" ] && eval "_ENV_$v=\${$v}"; done
+}
+env_restore() {
+  local v e; for v in "$@"; do e="_ENV_$v"; [ -n "${!e+x}" ] && eval "$v=\${$e}"; done
+}
+SETTINGS=(SIDESCREEN_HOST SIDESCREEN_IFACE SIDESCREEN_PEER SIDESCREEN_RES SIDESCREEN_FPS
+  SIDESCREEN_BITRATE SIDESCREEN_CODEC SIDESCREEN_APP SIDESCREEN_MIRROR_APP
+  SIDESCREEN_MOONLIGHT SIDESCREEN_NM_PROFILE SIDESCREEN_PORT)
+env_keep "${SETTINGS[@]}"
+# shellcheck disable=SC1090
+[ -r "$CONFIG_FILE" ] && . "$CONFIG_FILE"
+env_restore "${SETTINGS[@]}"
+
+HOST="${SIDESCREEN_HOST:-}"                  # fixed sender address; empty = find it on the cable
+IFACE="${SIDESCREEN_IFACE:-}"                # link interface; empty = first thunderbolt*
+PEER="${SIDESCREEN_PEER:-10.99.0.2}"         # address the sender installer assigns
+RES="${SIDESCREEN_RES:-}"                    # empty = this panel's resolution
+FPS="${SIDESCREEN_FPS:-}"                    # empty = this panel's refresh rate
+BITRATE="${SIDESCREEN_BITRATE:-}"            # Kbps; empty = 150000 on a cable, 40000 otherwise
+CODEC="${SIDESCREEN_CODEC:-auto}"
+APP="${SIDESCREEN_APP:-Sidescreen}"          # Sunshine app that creates the extended screen
+MIRROR_APP="${SIDESCREEN_MIRROR_APP:-Desktop}"
+NM_PROFILE="${SIDESCREEN_NM_PROFILE:-sidescreen-link}"
+PORT="${SIDESCREEN_PORT:-47989}"             # Sunshine's HTTP port
+
+say()  { printf '\033[1;36m==>\033[0m %s\n' "$*"; }
+warn() { printf '\033[1;33m!!\033[0m  %s\n' "$*" >&2; }
+die()  { printf '\033[1;31mxx\033[0m  %s\n' "$*" >&2; exit 1; }
+
+usage() {
+  cat <<EOF
+sidescreen $VERSION — use this machine as a display for another computer
+
+Usage: sidescreen [command] [options]
+
+Commands:
+  start          (default) connect to the sender and show its screen fullscreen
+  pair           pair with Sunshine on the sender (first time only)
+  status         show link, sender and stream state
+  stop           leave sidescreen mode
+
+Options:
+  --host ADDR    sender address; skips cable detection (use for Wi-Fi/Ethernet)
+  --mirror       mirror the sender's own screen instead of extending it
+  --app NAME     Sunshine app to start            (default: $APP)
+  --res WxH      stream resolution                (default: this panel)
+  --fps N        stream frame rate                (default: this panel)
+  --bitrate K    Kbps                             (default: 150000 cable, 40000 other)
+  --codec C      auto|H.264|HEVC|AV1              (default: $CODEC)
+  --windowed     run in a window instead of fullscreen
+  --stats        show Moonlight's performance overlay
+  -V, --version
+
+Leave with Ctrl+Alt+Shift+Q. Settings can also live in
+$CONFIG_FILE (SIDESCREEN_HOST=..., SIDESCREEN_RES=..., etc).
+EOF
+}
+
+# --- Moonlight ---------------------------------------------------------------
+ML=()
+find_moonlight() {
+  local c
+  if [ -n "${SIDESCREEN_MOONLIGHT:-}" ]; then
+    read -r -a ML <<<"$SIDESCREEN_MOONLIGHT"; return 0
+  fi
+  [ -x "$DATA_DIR/Moonlight.AppImage" ] && { ML=("$DATA_DIR/Moonlight.AppImage"); return 0; }
+  for c in moonlight-qt moonlight; do
+    command -v "$c" >/dev/null 2>&1 && { ML=("$c"); return 0; }
+  done
+  if command -v flatpak >/dev/null 2>&1 &&
+     flatpak info com.moonlight_stream.Moonlight >/dev/null 2>&1; then
+    ML=(flatpak run com.moonlight_stream.Moonlight); return 0
+  fi
+  return 1
+}
+need_moonlight() { find_moonlight || die "Moonlight not found — run install.sh, or install moonlight-qt from your distro/Flatpak."; }
+
+# --- this machine's panel ----------------------------------------------------
+native_mode() { # prints "WIDTHxHEIGHT REFRESH" for the active mode, best effort
+  local m=""
+  if command -v kscreen-doctor >/dev/null 2>&1; then
+    m=$(kscreen-doctor -o 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' |
+        awk '/^Output/{on=0} /^\tenabled/{on=1} on && /Modes:/{print; exit}' |
+        grep -oE '[0-9]+x[0-9]+@[0-9.]+\*' | head -n1 | tr -d '*' | tr '@' ' ')
+  fi
+  if [ -z "$m" ] && command -v wlr-randr >/dev/null 2>&1; then
+    m=$(wlr-randr 2>/dev/null | awk '/current/{print $1, $3; exit}')
+  fi
+  if [ -z "$m" ] && [ "${XDG_SESSION_TYPE:-}" = "x11" ] && command -v xrandr >/dev/null 2>&1; then
+    m=$(xrandr --current 2>/dev/null | awk '/\*/{for(i=2;i<=NF;i++) if($i ~ /\*/){print $1, $i; exit}}' | tr -d '*+')
+  fi
+  if [ -z "$m" ]; then # kernel's preferred mode of the first connected panel; refresh unknown
+    local s
+    for s in /sys/class/drm/card*-*/status; do
+      [ "$(cat "$s" 2>/dev/null)" = "connected" ] || continue
+      m=$(head -n1 "${s%status}modes" 2>/dev/null); [ -n "$m" ] && { m="$m 60"; break; }
+    done
+  fi
+  [ -n "$m" ] || return 1
+  # round the refresh rate: "119.96" -> 120
+  awk -v r="${m##* }" -v s="${m%% *}" 'BEGIN{printf "%s %d\n", s, r + 0.5}'
+}
+
+# --- link --------------------------------------------------------------------
+link_iface() {
+  if [ -n "$IFACE" ]; then echo "$IFACE"; return; fi
+  local d
+  for d in /sys/class/net/thunderbolt*; do
+    [ -e "$d" ] && { basename "$d"; return; }
+  done
+}
+
+bring_up_link() {
+  local ifc="$1" state
+  command -v nmcli >/dev/null 2>&1 || return 0
+  state=$(nmcli -t -g GENERAL.STATE dev show "$ifc" 2>/dev/null)
+  case "$state" in 100*) return 0 ;; esac
+  nmcli -t -f NAME con show 2>/dev/null | grep -qx "$NM_PROFILE" || return 0
+  nmcli con up "$NM_PROFILE" ifname "$ifc" >/dev/null 2>&1
+}
+
+probe() { timeout 1 bash -c "exec 3<>/dev/tcp/$1/$PORT" 2>/dev/null; }
+
+find_peer() {
+  local ifc="$1" c
+  {
+    echo "$PEER"
+    [ -r "/var/lib/NetworkManager/dnsmasq-$ifc.leases" ] &&
+      awk '{print $3}' "/var/lib/NetworkManager/dnsmasq-$ifc.leases"
+    ip -4 neigh show dev "$ifc" 2>/dev/null | awk '$0 !~ /FAILED|INCOMPLETE/ {print $1}'
+  } | awk 'NF && !seen[$0]++' | while read -r c; do
+    probe "$c" && { echo "$c"; break; }
+  done
+}
+
+ON_CABLE=0
+resolve_host() {
+  if [ -n "$HOST" ]; then
+    probe "$HOST" || die "Nothing answers on $HOST:$PORT — is Sunshine running on the sender?"
+    return 0
+  fi
+
+  local ifc tries=0 peer=""
+  ifc=$(link_iface)
+  if [ -z "$ifc" ]; then
+    say "Waiting for a Thunderbolt/USB4 cable to the sender… (Ctrl+C to cancel)"
+    say "No such cable? Use: sidescreen --host <sender-address>"
+    until ifc=$(link_iface) && [ -n "$ifc" ]; do sleep 1; done
+  fi
+  say "Link $ifc detected"
+  bring_up_link "$ifc" || warn "could not activate network profile '$NM_PROFILE' on $ifc"
+
+  say "Looking for Sunshine on the sender…"
+  while [ $tries -lt 45 ]; do
+    peer=$(find_peer "$ifc")
+    if [ -n "$peer" ]; then HOST="$peer"; ON_CABLE=1; echo "$peer" >"$HOST_FILE"; return 0; fi
+    tries=$((tries + 1)); sleep 1
+  done
+  die "The link is up but no Sunshine sender answered on it.
+    On the sender: run host/install.sh from this project, check that Sunshine
+    is running, and that a firewall is not blocking it. Then run: sidescreen"
+}
+
+# --- the running stream -------------------------------------------------------
+stream_pid() { # prints the PID of our stream if it is still alive
+  local pid; pid=$(cat "$PID_FILE" 2>/dev/null) || return 1
+  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && echo "$pid"
+}
+tree_pids() { local c; echo "$1"; for c in $(pgrep -P "$1" 2>/dev/null); do tree_pids "$c"; done; }
+stop_stream() { # ask Moonlight to quit; it ends the session on the sender itself
+  local top pids p ml="" i
+  top=$(stream_pid) || return 1
+  pids=$(tree_pids "$top")
+  for p in $pids; do
+    grep -qi moonlight "/proc/$p/comm" 2>/dev/null && ml="$ml $p"
+  done
+  # shellcheck disable=SC2086
+  kill -TERM ${ml:-$pids} 2>/dev/null
+  for i in $(seq 1 50); do kill -0 "$top" 2>/dev/null || break; sleep 0.1; done
+  # shellcheck disable=SC2086
+  kill -0 "$top" 2>/dev/null && kill -TERM $pids 2>/dev/null
+  rm -f "$PID_FILE"
+  return 0
+}
+
+# --- commands ----------------------------------------------------------------
+cmd_status() {
+  local mode ifc p
+  mode=$(native_mode) || mode="unknown"
+  echo "Panel:      $mode"
+  if find_moonlight; then echo "Moonlight:  ${ML[*]}"; else echo "Moonlight:  NOT FOUND"; fi
+  ifc=$(link_iface)
+  if [ -n "$ifc" ] && [ -e "/sys/class/net/$ifc" ]; then
+    echo "Link:       $ifc $(cat "/sys/class/net/$ifc/operstate" 2>/dev/null)" \
+         "$(ip -4 -br addr show "$ifc" 2>/dev/null | awk '{print $3}')"
+    p=$(find_peer "$ifc"); echo "Sender:     ${p:-not found on $ifc}"
+  else
+    echo "Link:       no Thunderbolt/USB4 network link"
+  fi
+  if [ -n "$HOST" ]; then
+    if probe "$HOST"; then echo "Host:       $HOST reachable"; else echo "Host:       $HOST NOT reachable"; fi
+  fi
+  [ -r "$HOST_FILE" ] && echo "Last host:  $(cat "$HOST_FILE")"
+  if stream_pid >/dev/null; then echo "Streaming:  yes"; else echo "Streaming:  no"; fi
+}
+
+cmd_pair() {
+  need_moonlight; resolve_host
+  local pin; pin=$(printf '%04d' $((RANDOM % 10000)))
+  say "Pairing with $HOST"
+  cat <<EOF
+
+    On the sender, open  https://localhost:47990  → PIN,
+    select this device and enter the PIN:  $pin
+
+EOF
+  if "${ML[@]}" pair "$HOST" --pin "$pin" >>"$LOG" 2>&1; then
+    say "Pairing finished. Run: sidescreen"
+  else
+    warn "Pairing did not complete — see $LOG"
+  fi
+}
+
+cmd_stop() {
+  if stop_stream; then say "Stopped"; else say "Not running"; fi
+  # Make sure the sender tears its virtual screen down as well.
+  if [ -r "$HOST_FILE" ] && find_moonlight; then
+    timeout 15 "${ML[@]}" quit "$(cat "$HOST_FILE")" >/dev/null 2>&1
+  fi
+  return 0
+}
+
+run_stream() { # $1 = app name
+  local args=(stream "$HOST" "$1"
+    --resolution "$RES" --fps "$FPS" --bitrate "$BITRATE"
+    --display-mode "$DISPLAY_MODE" --video-codec "$CODEC" --video-decoder auto
+    --absolute-mouse --capture-system-keys fullscreen
+    --no-game-optimization --quit-after --keep-awake --no-mute-on-focus-loss
+    --frame-pacing)
+  [ "$STATS" = 1 ] && args+=(--performance-overlay)
+
+  : >"$LOG"
+  # End a session left over from a pulled cable, so the sender starts clean.
+  timeout 15 "${ML[@]}" quit "$HOST" >>"$LOG" 2>&1
+  local cmd=("${ML[@]}" "${args[@]}") rc
+  if command -v systemd-inhibit >/dev/null 2>&1; then
+    cmd=(systemd-inhibit --what=idle:sleep:handle-lid-switch --who=sidescreen
+      --why="Acting as a display" "${cmd[@]}")
+  fi
+  "${cmd[@]}" >>"$LOG" 2>&1 &
+  echo $! >"$PID_FILE"
+  wait $!; rc=$?
+  rm -f "$PID_FILE"
+  return $rc
+}
+
+cmd_start() {
+  stream_pid >/dev/null && die "sidescreen is already running (sidescreen stop)."
+  need_moonlight; resolve_host
+
+  local mode=""
+  mode=$(native_mode) || true
+  [ -n "$RES" ] || RES="${mode%% *}"
+  [ -n "$FPS" ] || FPS="${mode##* }"
+  [ -n "$RES" ] || RES="1920x1080"
+  [ -n "$FPS" ] || FPS="60"
+  if [ -z "$BITRATE" ]; then
+    if [ "$ON_CABLE" = 1 ]; then BITRATE=150000; else BITRATE=40000; fi
+  fi
+
+  # Ask the sender what it offers, so a missing app or missing pairing is
+  # caught now instead of after Moonlight's long error timeout.
+  local apps
+  apps=$(timeout 25 "${ML[@]}" list "$HOST" 2>/dev/null | grep -vE '^[0-9:]+ - ')
+  if echo "$apps" | grep -qi 'not been paired'; then
+    die "This machine is not paired with the sender yet. Run: sidescreen pair"
+  fi
+  if [ -n "$apps" ] && [ "$APP" != "$MIRROR_APP" ] && ! echo "$apps" | grep -qxF "$APP"; then
+    warn "The sender has no '$APP' app (extended screen not set up there) — mirroring instead."
+    APP="$MIRROR_APP"
+  fi
+
+  say "Sidescreen ($APP): $HOST → ${RES}@${FPS}, ${BITRATE} Kbps, codec $CODEC"
+  say "Leave with Ctrl+Alt+Shift+Q"
+  run_stream "$APP"; local rc=$?
+
+  if grep -qiE 'has not been paired|not paired' "$LOG"; then
+    warn "This machine is not paired with the sender yet. Run: sidescreen pair"
+    return 1
+  fi
+  if [ "$APP" != "$MIRROR_APP" ] && grep -qiE "fail.*find.*app|app.*not found" "$LOG"; then
+    warn "The sender has no '$APP' app (extended screen not set up there) — mirroring instead."
+    run_stream "$MIRROR_APP"; rc=$?
+  fi
+  case $rc in 0|130|143) rc=0 ;; *) warn "Moonlight exited with code $rc — see $LOG" ;; esac
+  return $rc
+}
+
+CMD="start"; DISPLAY_MODE="fullscreen"; STATS=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    start|pair|status|stop) CMD="$1" ;;
+    --host)     HOST="${2:?--host needs an address}"; shift ;;
+    --app)      APP="${2:?--app needs a name}"; shift ;;
+    --mirror)   APP="$MIRROR_APP" ;;
+    --res)      RES="${2:?--res needs WxH}"; shift ;;
+    --fps)      FPS="${2:?--fps needs a number}"; shift ;;
+    --bitrate)  BITRATE="${2:?--bitrate needs Kbps}"; shift ;;
+    --codec)    CODEC="${2:?--codec needs a value}"; shift ;;
+    --windowed) DISPLAY_MODE="windowed" ;;
+    --stats)    STATS=1 ;;
+    -V|--version) echo "sidescreen $VERSION"; exit 0 ;;
+    -h|--help|help) usage; exit 0 ;;
+    *) usage >&2; exit 2 ;;
+  esac
+  shift
+done
+
+mkdir -p "$DATA_DIR"
+"cmd_$CMD"

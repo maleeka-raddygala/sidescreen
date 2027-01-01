@@ -1,0 +1,155 @@
+#!/usr/bin/env bash
+# sidescreen-display — runs on the SENDER. Creates or removes the virtual
+# output that the receiver shows, so the receiver appears as one more monitor
+# you can arrange in your desktop's display settings.
+#
+# Sunshine runs it as the prep command of the "Sidescreen" app:
+#   do:   sidescreen-display up
+#   undo: sidescreen-display down
+# and passes the receiver's resolution in SUNSHINE_CLIENT_WIDTH/HEIGHT/FPS.
+#
+# Backends:  kde       Plasma 6 on Wayland (krfb-virtualmonitor)      tested
+#            hyprland  hyprctl headless output                        experimental
+#            sway      swaymsg create_output                          experimental
+set -u
+
+CONFIG_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/sidescreen/host.conf"
+# shellcheck disable=SC1090
+[ -r "$CONFIG_FILE" ] && . "$CONFIG_FILE"
+
+NAME="${SIDESCREEN_NAME:-Sidescreen}"
+W="${SIDESCREEN_WIDTH:-${SUNSHINE_CLIENT_WIDTH:-1920}}"
+H="${SIDESCREEN_HEIGHT:-${SUNSHINE_CLIENT_HEIGHT:-1080}}"
+HZ="${SIDESCREEN_HZ:-${SUNSHINE_CLIENT_FPS:-60}}"
+SCALE="${SIDESCREEN_SCALE:-}"          # empty = 1.5 for panels 2560 wide and up, else 1
+BACKEND="${SIDESCREEN_BACKEND:-}"      # empty = detect
+LINK_IFACE="${SIDESCREEN_IFACE:-thunderbolt0}"
+UNIT="sidescreen-display"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/sidescreen"
+RUN_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+
+[ -n "$SCALE" ] || { if [ "$W" -ge 2560 ]; then SCALE=1.5; else SCALE=1; fi; }
+
+export XDG_RUNTIME_DIR="$RUN_DIR"
+import_session_env() { # Sunshine or an SSH shell may lack the session's variables
+  local v val
+  for v in WAYLAND_DISPLAY HYPRLAND_INSTANCE_SIGNATURE SWAYSOCK XDG_CURRENT_DESKTOP; do
+    [ -n "${!v:-}" ] && continue
+    val=$(systemctl --user show-environment 2>/dev/null | sed -n "s/^$v=//p")
+    [ -n "$val" ] && export "$v=$val"
+  done
+}
+import_session_env
+
+detect_backend() {
+  [ -n "$BACKEND" ] && { echo "$BACKEND"; return; }
+  case "${XDG_CURRENT_DESKTOP:-}" in
+    *KDE*) echo kde; return ;;
+    *Hyprland*) echo hyprland; return ;;
+    *sway*|*Sway*) echo sway; return ;;
+  esac
+  if [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]; then echo hyprland
+  elif [ -n "${SWAYSOCK:-}" ]; then echo sway
+  elif pgrep -x kwin_wayland >/dev/null 2>&1; then echo kde
+  else echo none; fi
+}
+
+# --- KDE Plasma (Wayland) ----------------------------------------------------
+kde_output="Virtual-$NAME"
+kde_outputs() { kscreen-doctor -o 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g'; }
+kde_block()   { kde_outputs | awk -v o="$kde_output" '/^Output/{p=($3==o)} p'; }
+kde_exists()  { kde_outputs | grep -qE "^Output: [0-9]+ $kde_output( |$)"; }
+
+kde_up() {
+  if ! systemctl --user is-active -q "$UNIT"; then
+    systemctl --user reset-failed "$UNIT" 2>/dev/null
+    # krfb-virtualmonitor also serves VNC; confine it to UNIX sockets so it is
+    # a display only and nothing listens on the network.
+    local props=(-p RestrictAddressFamilies=AF_UNIX)
+    # On a cable, tie the screen to it: pulling the cable removes the screen.
+    if [ -e "/sys/class/net/$LINK_IFACE" ]; then
+      local dev="sys-subsystem-net-devices-$LINK_IFACE.device"
+      props+=(-p "BindsTo=$dev" -p "After=$dev")
+    fi
+    systemd-run --user --quiet --collect --unit="$UNIT" "${props[@]}" \
+      krfb-virtualmonitor --name "$NAME" --resolution "${W}x${H}" --scale "$SCALE" \
+      --password "$(head -c6 /dev/urandom | base64)" --port 5931 || return 1
+  fi
+
+  local i
+  for i in $(seq 1 50); do kde_exists && break; sleep 0.1; done
+  kde_exists || { echo "virtual output $kde_output did not appear" >&2; return 1; }
+
+  # KWin remembers mode, scale and position per output. Set mode and scale only
+  # the first time this size is used; after that the user's settings win.
+  local marker="$STATE_DIR/kde-$NAME-${W}x${H}@${HZ}"
+  if [ ! -e "$marker" ]; then
+    if [ "$HZ" -gt 60 ]; then
+      # KWin keeps one set of saved settings for all virtual outputs, whatever
+      # their name, so the mode may already be there from an earlier screen.
+      if ! kde_block | grep 'Modes:' | grep -qE "${W}x${H}@($((HZ - 1))|$HZ)\\.[0-9]+"; then
+        kscreen-doctor "output.$kde_output.addCustomMode.$W.$H.$((HZ * 1000)).full" >/dev/null 2>&1
+        sleep 0.3
+      fi
+      kscreen-doctor "output.$kde_output.mode.${W}x${H}@${HZ}" >/dev/null 2>&1
+    fi
+    kscreen-doctor "output.$kde_output.scale.$SCALE" >/dev/null 2>&1
+    mkdir -p "$STATE_DIR" && : >"$marker"
+  fi
+  sleep 0.3
+}
+kde_down()   { systemctl --user stop "$UNIT" 2>/dev/null; return 0; }
+kde_status() { if kde_exists; then kde_block | grep -E '^Output|Modes|Geometry|Scale'; else echo "$kde_output: not present"; fi; }
+
+# --- Hyprland (experimental) -------------------------------------------------
+hypr_up() {
+  hyprctl monitors all 2>/dev/null | grep -q "^Monitor $NAME " ||
+    hyprctl output create headless "$NAME" >/dev/null || return 1
+  hyprctl keyword monitor "$NAME,${W}x${H}@${HZ},auto,$SCALE" >/dev/null
+}
+hypr_down()   { hyprctl output remove "$NAME" >/dev/null 2>&1; return 0; }
+hypr_status() { hyprctl monitors all 2>/dev/null | grep -A3 "^Monitor $NAME " || echo "$NAME: not present"; }
+
+# --- Sway (experimental) -----------------------------------------------------
+sway_names() { swaymsg -t get_outputs -r 2>/dev/null | grep -oE '"name": *"[^"]+"' | cut -d'"' -f4 | sort; }
+sway_up() {
+  local before after out
+  out=$(cat "$RUN_DIR/sidescreen-sway-output" 2>/dev/null)
+  if [ -z "$out" ] || ! sway_names | grep -qx "$out"; then
+    before=$(sway_names)
+    swaymsg create_output >/dev/null || return 1
+    sleep 0.3
+    after=$(sway_names)
+    out=$(comm -13 <(echo "$before") <(echo "$after") | head -n1)
+    [ -n "$out" ] || { echo "could not find the new headless output" >&2; return 1; }
+    echo "$out" >"$RUN_DIR/sidescreen-sway-output"
+  fi
+  swaymsg output "$out" mode "${W}x${H}@${HZ}Hz" scale "$SCALE" >/dev/null
+}
+sway_down() {
+  local out; out=$(cat "$RUN_DIR/sidescreen-sway-output" 2>/dev/null)
+  [ -n "$out" ] && swaymsg output "$out" unplug >/dev/null 2>&1
+  rm -f "$RUN_DIR/sidescreen-sway-output"; return 0
+}
+sway_status() {
+  local out; out=$(cat "$RUN_DIR/sidescreen-sway-output" 2>/dev/null)
+  if [ -n "$out" ] && sway_names | grep -qx "$out"; then echo "$out: present"; else echo "headless output: not present"; fi
+}
+
+backend=$(detect_backend)
+run() { # $1 = up|down|status
+  case "$backend" in
+    kde)      "kde_$1" ;;
+    hyprland) "hypr_$1" ;;
+    sway)     "sway_$1" ;;
+    *) echo "sidescreen-display: no virtual-display backend for this desktop" \
+            "(${XDG_CURRENT_DESKTOP:-unknown}); use 'sidescreen --mirror' on the receiver." >&2
+       return 1 ;;
+  esac
+}
+
+case "${1:-}" in
+  up|down|status) run "$1" ;;
+  backend) echo "$backend" ;;
+  *) echo "usage: sidescreen-display up|down|status|backend" >&2; exit 2 ;;
+esac
