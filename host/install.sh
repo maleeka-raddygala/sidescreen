@@ -14,7 +14,9 @@
 #   SIDESCREEN_IFACE      link interface          (default: thunderbolt0)
 #   SIDESCREEN_ADDR       this machine's address  (default: 10.99.0.2/24)
 #   SUNSHINE_CONFIG_DIR   Sunshine config dir     (default: ~/.config/sunshine)
-set -euo pipefail
+# No pipefail: checks like `cmd | grep -q` end the pipe early, and pipefail would
+# turn that into a random failure.
+set -eu
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BIN_DIR="${SIDESCREEN_BIN_DIR:-$HOME/.local/bin}"
@@ -45,7 +47,7 @@ die()  { printf '\033[1;31mxx\033[0m  %s\n' "$*" >&2; exit 1; }
 
 sunshine_unit() {
   systemctl --user list-unit-files --no-legend 2>/dev/null |
-    awk '$1 ~ /[Ss]unshine.*\.service$/ {print $1; exit}'
+    awk '$1 ~ /[Ss]unshine.*\.service$/ && !found {print $1; found=1}'
 }
 
 # --- Sunshine config helpers -------------------------------------------------

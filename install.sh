@@ -8,7 +8,9 @@
 # Environment:
 #   SIDESCREEN_IFACE   link interface to configure   (default: thunderbolt0)
 #   SIDESCREEN_ADDR    this machine's link address   (default: 10.99.0.1/24)
-set -euo pipefail
+# No pipefail: checks like `cmd | grep -q` end the pipe early, and pipefail would
+# turn that into a random failure.
+set -eu
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/sidescreen"
